@@ -1,0 +1,220 @@
+//Incluir libreria de control de servos para ESP32 
+
+#include <ESP32Servo.h>
+
+/* =========================================================================
+ * Configuración de hardware
+ * ========================================================================= */
+#define SENSOR_PIN               4
+#define SERVO_PIN                18
+
+#define SENSOR_ACTIVE_LEVEL      HIGH   // nivel que indica sensor activado
+#define DEBOUNCE_TIME_US         5000UL // antirrebote del sensor (5 ms)
+
+/* =========================================================================
+ * Pulsos PWM del servo (en microsegundos)
+ * ========================================================================= */
+#define PULSE_STOP                1500u
+#define PULSE_FORWARD             1280u
+#define PULSE_BACKWARD            1710u
+#define PULSE_MIN                 1000u
+#define PULSE_MAX                 2000u
+
+/* =========================================================================
+ * Parámetros de calibración (tiempos en ms)
+ * ========================================================================= */
+#define MOVE_FWD_TIME_MS          180u
+#define MOVE_BACK_TIME_MS         180u
+#define HOLD_TIME_MS              2000u
+
+/* =========================================================================
+ * Estados de la FSM
+ * ========================================================================= */
+typedef enum {
+    STATE_IDLE,
+    STATE_MOVING_FWD,
+    STATE_WAITING,
+    STATE_MOVING_BACK,
+    STATE_WAIT_SENSOR_RELEASE,
+} fsm_state_t;
+
+static fsm_state_t current_state = STATE_IDLE;
+static bool        cycle_running = false;
+
+static unsigned long fwd_start_ms  = 0;
+static unsigned long wait_start_ms = 0;
+static unsigned long back_start_ms = 0;
+
+Servo servo;
+
+/* =========================================================================
+ * Variables compartidas con la ISR del sensor
+ * ========================================================================= */
+volatile bool     g_sensor_event   = false; // flag puesto por la ISR
+volatile bool     g_irq_enabled    = true;  // habilita/inhabilita el efecto de la ISR
+volatile uint64_t g_last_isr_us    = 0;
+
+/* =========================================================================
+ * ISR del sensor (equivalente a sensor_gpio_isr_handler)
+ * ========================================================================= */
+void IRAM_ATTR sensor_isr_handler(void)
+{
+    if (!g_irq_enabled) {
+        return;
+    }
+
+    uint64_t now_us = micros();
+
+    if ((now_us - g_last_isr_us) < DEBOUNCE_TIME_US) {
+        return;
+    }
+
+    g_last_isr_us  = now_us;
+    g_sensor_event = true;
+}
+
+/* =========================================================================
+ * Helpers
+ * ========================================================================= */
+static inline uint32_t clamp_pulse(uint32_t pulse_us)
+{
+    if (pulse_us < PULSE_MIN) return PULSE_MIN;
+    if (pulse_us > PULSE_MAX) return PULSE_MAX;
+    return pulse_us;
+}
+
+static inline void servo_set_pulse(uint32_t pulse_us)
+{
+    servo.writeMicroseconds(clamp_pulse(pulse_us));
+}
+
+static inline void sensor_enable_interrupt(void)
+{
+    g_irq_enabled = true;
+    attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), sensor_isr_handler, RISING);
+}
+
+static inline void sensor_disable_interrupt(void)
+{
+    g_irq_enabled = false;
+    detachInterrupt(digitalPinToInterrupt(SENSOR_PIN));
+}
+
+static inline bool sensor_is_active(void)
+{
+    return digitalRead(SENSOR_PIN) == SENSOR_ACTIVE_LEVEL;
+}
+
+/* =========================================================================
+ * setup()
+ * ========================================================================= */
+void setup(void)
+{
+    Serial.begin(115200);
+    Serial.println("=== Iniciando firmware ===");
+
+    // El sensor usa pull-down interno; el pulso activo es HIGH (POSEDGE)
+    pinMode(SENSOR_PIN, INPUT_PULLDOWN);
+
+    // ESP32Servo necesita reservar un timer/canal LEDC antes de attach()
+    ESP32PWM::allocateTimer(0);
+    servo.setPeriodHertz(50);              // 50 Hz, igual que el MCPWM original (20 ms)
+    servo.attach(SERVO_PIN, PULSE_MIN, PULSE_MAX);
+    servo_set_pulse(PULSE_STOP);
+
+    sensor_enable_interrupt();
+
+    Serial.println("Sistema listo. Esperando sensor.");
+}
+
+/* =========================================================================
+ * loop() — sustituye a fsm_event_task, ahora no bloqueante con millis()
+ * ========================================================================= */
+void loop(void)
+{
+    // Lee y limpia el flag de la ISR de forma atómica
+    noInterrupts();
+    bool sensor_fired = g_sensor_event;
+    g_sensor_event = false;
+    interrupts();
+
+    switch (current_state) {
+
+    case STATE_IDLE:
+        if (sensor_fired && !cycle_running) {
+            cycle_running = true;
+
+            Serial.println("[IDLE->FWD] Sensor detectado. Iniciando avance.");
+            sensor_disable_interrupt();
+
+            servo_set_pulse(PULSE_FORWARD);
+            fwd_start_ms = millis();
+
+            current_state = STATE_MOVING_FWD;
+        }
+        break;
+
+    case STATE_MOVING_FWD: {
+        unsigned long elapsed_ms = millis() - fwd_start_ms;
+
+        if (elapsed_ms >= MOVE_FWD_TIME_MS) {
+            servo_set_pulse(PULSE_STOP);
+            Serial.printf("[FWD->WAIT] Avance completo. Esperando %u ms.\n", HOLD_TIME_MS);
+
+            wait_start_ms = millis();
+            current_state = STATE_WAITING;
+        } else if (sensor_fired) {
+            Serial.println("[FWD] Sensor ignorado durante el movimiento.");
+        }
+        break;
+    }
+
+    case STATE_WAITING: {
+        unsigned long elapsed_ms = millis() - wait_start_ms;
+
+        if (elapsed_ms >= HOLD_TIME_MS) {
+            Serial.println("[WAIT->BACK] Tiempo cumplido. Iniciando retorno.");
+            servo_set_pulse(PULSE_BACKWARD);
+
+            back_start_ms = millis();
+            current_state = STATE_MOVING_BACK;
+        } else if (sensor_fired) {
+            Serial.println("[WAIT] Sensor ignorado durante la espera.");
+        }
+        break;
+    }
+
+    case STATE_MOVING_BACK: {
+        unsigned long elapsed_ms = millis() - back_start_ms;
+
+        if (elapsed_ms >= MOVE_BACK_TIME_MS) {
+            servo_set_pulse(PULSE_STOP);
+            Serial.println("[BACK->RELEASE] Retorno completado. Esperando liberación del sensor.");
+
+            current_state = STATE_WAIT_SENSOR_RELEASE;
+        } else if (sensor_fired) {
+            Serial.println("[BACK] Sensor ignorado durante el retorno.");
+        }
+        break;
+    }
+
+    case STATE_WAIT_SENSOR_RELEASE:
+        if (!sensor_is_active()) {
+            sensor_enable_interrupt();
+            cycle_running = false;
+
+            Serial.println("[RELEASE->IDLE] Sensor liberado. Sistema en reposo.");
+            current_state = STATE_IDLE;
+        } else {
+            delay(20); // pequeño respiro mientras se libera el sensor
+        }
+        break;
+
+    default:
+        servo_set_pulse(PULSE_STOP);
+        sensor_enable_interrupt();
+        cycle_running = false;
+        current_state = STATE_IDLE;
+        break;
+    }
+}
